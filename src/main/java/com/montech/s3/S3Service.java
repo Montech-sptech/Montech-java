@@ -1,6 +1,7 @@
 package com.montech.s3;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 
@@ -89,5 +90,19 @@ public class S3Service {
                 .build();
 
         return s3Client.getObjectAsBytes(request).asUtf8String();
+    }
+
+    public void gravarTexto(String key, String conteudo, String contentType) {
+        PutObjectRequest request = PutObjectRequest.builder()
+                .bucket(bucketName)
+                .key(key)
+                .contentType(contentType)
+                .build();
+
+        s3Client.putObject(request, RequestBody.fromString(conteudo, StandardCharsets.UTF_8));
+    }
+
+    public void gravarJson(String key, String json) {
+        gravarTexto(key, json, "application/json");
     }
 }

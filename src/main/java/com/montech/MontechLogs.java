@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.montech.bd.*;
 import com.montech.jira.config.Jira;
+import com.montech.s3.ChamadoBronzeWriter;
 import com.montech.s3.S3Provider;
 import com.montech.s3.S3Service;
 import io.github.cdimascio.dotenv.Dotenv;
@@ -61,10 +62,14 @@ public class MontechLogs {
 
     private static long INTERVALO_MS = 10000L;
 
+    // Quantos eventos pendentes são enviados ao bronze por ciclo (evita rajada no histórico)
+    private static final int LIMITE_ENVIO_POR_CICLO = 50;
+
     public static void main(String[] args) {
         MontechDao dao = new MontechDao(new ConexaoBanco().getJdbcTemplate());
         S3Service s3 = new S3Service(new S3Provider().getS3Client(), BUCKET);
         ObjectMapper mapper = new ObjectMapper();
+        ChamadoBronzeWriter writer = new ChamadoBronzeWriter(s3, mapper);
 
         System.out.println("Monitor iniciado.");
 
@@ -72,7 +77,7 @@ public class MontechLogs {
             long inicio = System.currentTimeMillis();
 
             try {
-                executarCiclo(dao, s3, mapper);
+                executarCiclo(dao, s3, mapper, writer);
             } catch (Exception e) {
                 System.err.println("Falha no ciclo: " + e.getMessage());
             }
@@ -90,7 +95,8 @@ public class MontechLogs {
         }
     }
 
-    private static void executarCiclo(MontechDao dao, S3Service s3, ObjectMapper mapper) {
+    private static void executarCiclo(MontechDao dao, S3Service s3, ObjectMapper mapper,
+                                      ChamadoBronzeWriter writer) {
         // Caches recriados a cada ciclo, para pegar mudanças de URL, e-mail ou token do Jira no banco
         Map<Integer, Aeroporto> aeroportos = new HashMap<>();
         Map<Integer, Jira> jiras = new HashMap<>();
@@ -164,11 +170,16 @@ public class MontechLogs {
             }
         }
 
-        if (totalAbertos == 0 && totalFechados == 0) {
+        // 3) Por último, envia ao bronze os eventos ainda não enviados (inclui os deste ciclo)
+        int[] enviados = enviarPendentesBronze(dao, writer);
+
+        if (totalAbertos == 0 && totalFechados == 0 && enviados[0] == 0 && enviados[1] == 0) {
             System.out.println("Nada para cadastrar ou atualizar neste ciclo.");
         } else {
             System.out.println("Resumo do ciclo: " + totalAbertos + " chamado(s) aberto(s), "
-                    + totalFechados + " chamado(s) fechado(s).");
+                    + totalFechados + " chamado(s) fechado(s), "
+                    + enviados[0] + " evento(s) ABERTO e " + enviados[1]
+                    + " evento(s) FECHADO enviado(s) ao bronze.");
         }
         System.out.println("===== Ciclo finalizado =====");
     }
@@ -226,20 +237,25 @@ public class MontechLogs {
                 System.out.println("Verificando no Jira (aeroporto " + entry.getKey() + ") se algum dos "
                         + porChave.size() + " chamado(s) foi fechado...");
 
-                Set<String> fechadas = jira.buscarChavesFechadas(new ArrayList<>(porChave.keySet()));
+                Map<String, LocalDateTime> fechadas =
+                        jira.buscarFechadas(new ArrayList<>(porChave.keySet()), FUSO);
 
                 if (fechadas.isEmpty()) {
                     System.out.println("Nenhum chamado fechado no Jira (aeroporto " + entry.getKey() + ").");
                     continue;
                 }
 
-                for (String chave : fechadas) {
+                for (Map.Entry<String, LocalDateTime> fechada : fechadas.entrySet()) {
+                    String chave = fechada.getKey();
                     ChamadoAberto c = porChave.get(chave);
                     if (c == null) continue;
 
+                    // dt_fim = momento da resolução no Jira; se o Jira não informou, usa o horário atual
+                    LocalDateTime dtFim = fechada.getValue() != null ? fechada.getValue() : agora;
+
                     System.out.println("Chamado " + chave + " está fechado no Jira. "
                             + "Atualizando dt_fim no banco de dados...");
-                    dao.fecharChamado(c.getIdChamado(), agora);
+                    dao.fecharChamado(c.getIdChamado(), dtFim);
                     System.out.println("Chamado " + chave + " atualizado como FECHADO (" + c.getTitulo() + ")");
                     fechados++;
                 }
@@ -249,6 +265,51 @@ public class MontechLogs {
             }
         }
         return fechados;
+    }
+
+    // ---------------------------------------------------------------
+    // Envio dos eventos de chamado ao bronze
+    // ---------------------------------------------------------------
+
+    /**
+     * Envia ao bronze os eventos que ainda não foram enviados: primeiro os ABERTO,
+     * depois os FECHADO (que só são listados depois de o ABERTO ter sido enviado).
+     * Falha em um chamado não impede os outros, e o que falhar é tentado de novo
+     * no próximo ciclo. Retorna {abertos enviados, fechados enviados}.
+     */
+    private static int[] enviarPendentesBronze(MontechDao dao, ChamadoBronzeWriter writer) {
+        int abertos = 0;
+        int fechados = 0;
+
+        try {
+            for (ChamadoEvento c : dao.listarPendentesBronzeAberto(LIMITE_ENVIO_POR_CICLO)) {
+                try {
+                    String chave = writer.enviar(c, ChamadoBronzeWriter.Evento.ABERTO);
+                    dao.marcarEnviadoBronzeAberto(c.getIdChamado(), LocalDateTime.now(FUSO));
+                    System.out.println("Evento ABERTO de " + c.getChaveJira() + " enviado ao bronze: " + chave);
+                    abertos++;
+                } catch (Exception e) {
+                    System.err.println("Falha ao enviar o evento ABERTO de " + c.getChaveJira()
+                            + " ao bronze (será tentado de novo): " + e.getMessage());
+                }
+            }
+
+            for (ChamadoEvento c : dao.listarPendentesBronzeFechado(LIMITE_ENVIO_POR_CICLO)) {
+                try {
+                    String chave = writer.enviar(c, ChamadoBronzeWriter.Evento.FECHADO);
+                    dao.marcarEnviadoBronzeFechado(c.getIdChamado(), LocalDateTime.now(FUSO));
+                    System.out.println("Evento FECHADO de " + c.getChaveJira() + " enviado ao bronze: " + chave);
+                    fechados++;
+                } catch (Exception e) {
+                    System.err.println("Falha ao enviar o evento FECHADO de " + c.getChaveJira()
+                            + " ao bronze (será tentado de novo): " + e.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Falha ao consultar os envios pendentes ao bronze: " + e.getMessage());
+        }
+
+        return new int[]{abertos, fechados};
     }
 
     // ---------------------------------------------------------------
@@ -399,15 +460,16 @@ public class MontechLogs {
                 c.getNomeComponente(), a.getValor(), nvl(c.getUnidadeMedida()), limites, srv.getNomeServidor());
 
         System.out.println(nome + "Cadastrando chamado " + chaveJira + " no banco de dados...");
-        dao.inserirChamado(
+        int idChamado = dao.inserirChamado(
                 limitar(titulo, 200),
                 limitar(descricaoBanco, 255),
                 status,
                 linkJira,
                 agora,
-                c.getIdServidorComponente());
+                c.getIdServidorComponente(),
+                a.getValor());
 
-        System.out.println(nome + "Chamado " + chaveJira + " cadastrado: "
+        System.out.println(nome + "Chamado " + chaveJira + " (id " + idChamado + ") cadastrado: "
                 + c.getNomeComponente() + " em " + (critico ? "CRÍTICO" : "ATENÇÃO")
                 + " (" + String.format("%.2f", a.getValor()) + " " + nvl(c.getUnidadeMedida()) + ")");
         return true;

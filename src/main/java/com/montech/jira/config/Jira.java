@@ -11,9 +11,14 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -139,8 +144,19 @@ public class Jira {
      */
     public Set<String> buscarChavesFechadas(List<String> chaves)
             throws IOException, InterruptedException {
+        return new HashSet<>(buscarFechadas(chaves, ZoneId.systemDefault()).keySet());
+    }
 
-        Set<String> fechadas = new HashSet<>();
+    /**
+     * Recebe chaves de chamados e devolve, para cada uma que já está concluída
+     * (statusCategory = Done), a data de resolução registrada no Jira, convertida
+     * para o fuso informado. O valor é null quando o Jira concluiu a issue sem
+     * preencher a resolução: quem chama decide o que usar nesse caso.
+     */
+    public Map<String, LocalDateTime> buscarFechadas(List<String> chaves, ZoneId fuso)
+            throws IOException, InterruptedException {
+
+        Map<String, LocalDateTime> fechadas = new HashMap<>();
 
         List<String> validas = new ArrayList<>();
         for (String k : chaves) {
@@ -154,18 +170,39 @@ public class Jira {
             List<String> lote = validas.subList(i, Math.min(i + tamanhoLote, validas.size()));
 
             String jql = "key in (" + String.join(",", lote) + ") AND statusCategory = Done";
-            JsonNode resultado = buscarJql(jql, tamanhoLote);
+            JsonNode resultado = buscarJql(jql, tamanhoLote, "key,resolutiondate");
 
             for (JsonNode issue : resultado.path("issues")) {
-                fechadas.add(issue.path("key").asText());
+                String resolucao = issue.path("fields").path("resolutiondate").asText(null);
+                fechadas.put(issue.path("key").asText(), converterData(resolucao, fuso));
             }
         }
         return fechadas;
     }
 
+    /** O Jira devolve algo como 2026-11-27T16:38:46.123-0300; converte para o fuso pedido. */
+    private LocalDateTime converterData(String texto, ZoneId fuso) {
+        if (texto == null || texto.isBlank() || "null".equals(texto)) return null;
+        try {
+            return OffsetDateTime.parse(texto, DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSZ"))
+                    .atZoneSameInstant(fuso).toLocalDateTime();
+        } catch (DateTimeParseException e1) {
+            try {
+                return OffsetDateTime.parse(texto).atZoneSameInstant(fuso).toLocalDateTime();
+            } catch (DateTimeParseException e2) {
+                return null;
+            }
+        }
+    }
+
     private JsonNode buscarJql(String jql, int maxResults) throws IOException, InterruptedException {
-        String url = baseUrl + "/rest/api/3/search/jql?maxResults=" + maxResults + "&fields=key&jql="
-                + URLEncoder.encode(jql, StandardCharsets.UTF_8);
+        return buscarJql(jql, maxResults, "key");
+    }
+
+    private JsonNode buscarJql(String jql, int maxResults, String fields) throws IOException, InterruptedException {
+        String url = baseUrl + "/rest/api/3/search/jql?maxResults=" + maxResults
+                + "&fields=" + URLEncoder.encode(fields, StandardCharsets.UTF_8)
+                + "&jql=" + URLEncoder.encode(jql, StandardCharsets.UTF_8);
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(url))
