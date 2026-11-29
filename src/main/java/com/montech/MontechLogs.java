@@ -1,15 +1,16 @@
 package com.montech;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.montech.bd.*;
 import com.montech.jira.config.Jira;
 import com.montech.s3.ChamadoBronzeWriter;
+import com.montech.s3.LeituraAlerta;
 import com.montech.s3.S3Provider;
 import com.montech.s3.S3Service;
 import io.github.cdimascio.dotenv.Dotenv;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -22,22 +23,22 @@ public class MontechLogs {
     private static final String BUCKET = dotenv.get("MONTECH_BUCKET");
     private static String PROJETO_JIRA = "LOGS";
     private static ZoneId FUSO = ZoneId.of("America/Sao_Paulo");
-    private static Integer JANELA_MINUTOS = 15;
 
-    private static Map<String, String> CAMPO_POR_COMPONENTE = Map.of(
-            "UsoCPU_Geral", "UsoCPU_Geral_mean",
-            "UsoRAM", "UsoRAM_mean",
-            "UsoDisco", "UsoDisco_mean",
-            "Qtd_Processos", "Qtd_Processos_mean",
-            "Swap_In", "Delta_Swap_In_sum",
-            "Swap_Out", "Delta_Swap_Out_sum",
-            "Disco_Read_Bytes", "Delta_Read_Bytes_sum",
-            "Disco_Write_Bytes", "Delta_Write_Bytes_sum",
-            "Rede_Bytes_Enviados", "Delta_Rede_Bytes_Enviados_sum",
-            "Rede_Bytes_Recebidos", "Delta_Rede_Bytes_Recebidos_sum");
+    // Quantos registros (minutos) seguidos acima do limite são necessários para abrir o chamado
+    private static final int MINUTOS_PARA_ALERTAR = lerInteiro("MINUTOS_PARA_ALERTAR", 5);
+    // Idade máxima (em minutos) do registro do java-alertas; acima disso o dado é considerado velho
+    private static final int IDADE_MAXIMA_DADO_MIN = lerInteiro("IDADE_MAXIMA_DADO_MIN", 5);
+    // Entre dois registros consecutivos (1 por minuto), passar disso significa que faltou um minuto
+    private static final long TOLERANCIA_ENTRE_REGISTROS_MS = 90_000L;
 
-    // Componentes sem mapeamento: avisa uma única vez para não repetir a cada ciclo
-    private static final Set<String> SEM_MAPEAMENTO_AVISADOS = new HashSet<>();
+    private static final SustentacaoAlerta SUSTENTACAO =
+            new SustentacaoAlerta(MINUTOS_PARA_ALERTAR, TOLERANCIA_ENTRE_REGISTROS_MS);
+
+    // Horário (ate) do último registro processado de cada servidor, por token
+    private static final Map<String, Long> ULTIMO_ATE = new HashMap<>();
+
+    // Campos que não vêm no java-alertas: avisa uma única vez para não repetir a cada ciclo
+    private static final Set<String> SEM_CAMPO_AVISADOS = new HashSet<>();
 
     enum Severidade { NORMAL, ATENCAO, CRITICO }
 
@@ -46,18 +47,25 @@ public class MontechLogs {
         private Severidade severidade;
         private Double valor;
         private String label;
+        private int minutos;
+        private long ate;
 
-        Alerta(LimiteComponente componente, Severidade severidade, Double valor, String label) {
+        Alerta(LimiteComponente componente, Severidade severidade, Double valor, String label,
+               int minutos, long ate) {
             this.componente = componente;
             this.severidade = severidade;
             this.valor = valor;
             this.label = label;
+            this.minutos = minutos;
+            this.ate = ate;
         }
 
         LimiteComponente getComponente() { return componente; }
         Severidade getSeveridade() { return severidade; }
         Double getValor() { return valor; }
         String getLabel() { return label; }
+        int getMinutos() { return minutos; }
+        long getAte() { return ate; }
     }
 
     private static long INTERVALO_MS = 10000L;
@@ -102,7 +110,6 @@ public class MontechLogs {
         Map<Integer, Jira> jiras = new HashMap<>();
 
         LocalDateTime agora = LocalDateTime.now(FUSO);
-        String data = agora.toLocalDate().toString();
 
         int totalAbertos = 0;
         int totalFechados = 0;
@@ -126,39 +133,52 @@ public class MontechLogs {
 
             // erro em um servidor não pode parar os demais
             try {
-                String chave = String.format("03-gold/%d/%d/%s/%s/%s-%s.json",
-                        srv.getIdEmpresa(), srv.getFkAeroporto(), srv.getToken(),
-                        data, srv.getToken(), data);
+                String chave = String.format("03-gold/java-alertas/%s.json", srv.getToken());
 
-                System.out.println(nome + "Lendo JSON do dia no S3: " + chave);
+                System.out.println(nome + "Lendo o java-alertas no S3: " + chave);
 
                 String conteudo;
                 try {
                     conteudo = s3.lerTexto(chave);
                 } catch (NoSuchKeyException e) {
-                    System.out.println(nome + "Sem JSON hoje, nada para analisar.");
+                    System.out.println(nome + "Sem java-alertas para este servidor, nada para analisar.");
                     continue;
                 }
 
-                List<JsonNode> janela = registrosDaJanela(mapper.readTree(conteudo), agora);
-                if (janela.isEmpty()) {
-                    System.out.println(nome + "Sem registros na janela de " + JANELA_MINUTOS
-                            + " min, nada para analisar.");
+                LeituraAlerta leitura = LeituraAlerta.de(mapper, conteudo);
+
+                // o arquivo é lido a cada 10 s, mas só muda a cada minuto: cada registro é processado uma vez
+                Long ultimoAte = ULTIMO_ATE.get(srv.getToken());
+                if (ultimoAte != null && leitura.getAte() <= ultimoAte) {
+                    System.out.println(nome + "Sem registro novo desde a última leitura.");
                     continue;
                 }
-                System.out.println(nome + janela.size() + " registro(s) na janela de "
-                        + JANELA_MINUTOS + " min.");
+
+                // coletor parado ou ETL atrasada: não avalia dado velho
+                long idadeMin = (Instant.now().toEpochMilli() - leitura.getAte()) / 60000L;
+                if (idadeMin > IDADE_MAXIMA_DADO_MIN) {
+                    System.out.println(nome + "Registro de " + horaLocal(leitura.getAte()) + " com "
+                            + idadeMin + " min (máximo de " + IDADE_MAXIMA_DADO_MIN + " min): dado velho ignorado.");
+                    continue;
+                }
+                ULTIMO_ATE.put(srv.getToken(), leitura.getAte());
+
+                System.out.println(nome + "Registro novo de " + horaLocal(leitura.getAte()) + " ("
+                        + leitura.getLeituras() + " leitura(s)"
+                        + (leitura.isParcial() ? ", minuto parcial" : "") + ").");
 
                 System.out.println(nome + "Buscando limites dos componentes no banco de dados...");
                 List<LimiteComponente> limites = dao.listarLimites(srv.getIdServidor());
 
                 System.out.println(nome + "Comparando " + limites.size() + " componente(s) com os limites...");
-                List<Alerta> alertas = avaliar(srv, limites, janela);
+                List<Alerta> alertas = avaliar(srv, limites, leitura);
                 if (alertas.isEmpty()) {
-                    System.out.println(nome + "Todos os componentes dentro dos limites, nada para cadastrar.");
+                    System.out.println(nome + "Nenhum componente acima do limite por " + MINUTOS_PARA_ALERTAR
+                            + " minuto(s) seguido(s), nada para cadastrar.");
                     continue;
                 }
-                System.out.println(nome + alertas.size() + " componente(s) acima do limite.");
+                System.out.println(nome + alertas.size() + " componente(s) acima do limite por "
+                        + MINUTOS_PARA_ALERTAR + " minuto(s) ou mais.");
 
                 Aeroporto aero = obterAeroporto(dao, aeroportos, srv.getFkAeroporto());
                 Jira jira = obterJira(dao, aeroportos, jiras, srv.getFkAeroporto());
@@ -316,40 +336,25 @@ public class MontechLogs {
     // Avaliação dos registros
     // ---------------------------------------------------------------
 
-    private static List<JsonNode> registrosDaJanela(JsonNode registros, LocalDateTime agora) {
-        LocalDateTime inicio = agora.minusMinutes(JANELA_MINUTOS);
-        List<JsonNode> janela = new ArrayList<>();
-        for (JsonNode r : registros) {
-            LocalDateTime hora = LocalDateTime.parse(r.path("Hora").asText());
-            if (!hora.isAfter(agora) && hora.plusHours(1).isAfter(inicio)) {
-                janela.add(r);
-            }
-        }
-        return janela;
-    }
-
-    private static List<Alerta> avaliar(ServidorMonitorado srv, List<LimiteComponente> limites, List<JsonNode> janela) {
+    private static List<Alerta> avaliar(ServidorMonitorado srv, List<LimiteComponente> limites,
+                                        LeituraAlerta leitura) {
         List<Alerta> alertas = new ArrayList<>();
 
         for (LimiteComponente lim : limites) {
-            String campo = CAMPO_POR_COMPONENTE.get(lim.getNomeCodigo());
-            if (campo == null) {
-                if (SEM_MAPEAMENTO_AVISADOS.add(lim.getNomeCodigo())) {
-                    System.err.println("Componente sem mapeamento para o JSON: " + lim.getNomeCodigo());
+            String campo = LeituraAlerta.campoDoComponente(lim.getNomeCodigo());
+            if (!leitura.temCampo(campo)) {
+                if (SEM_CAMPO_AVISADOS.add(srv.getIdServidor() + ":" + campo)) {
+                    System.err.println("[" + srv.getNomeServidor() + "] Componente " + lim.getNomeCodigo()
+                            + " (campo " + campo + ") não vem no java-alertas, será ignorado.");
                 }
                 continue;
             }
 
-            Double valor = null;
-            for (JsonNode r : janela) {
-                if (r.hasNonNull(campo)) {
-                    double v = r.get(campo).asDouble();
-                    valor = (valor == null) ? v : Math.max(valor, v);
-                }
-            }
-            if (valor == null) continue;
+            SustentacaoAlerta.Resultado r = SUSTENTACAO.registrar(
+                    lim.getIdServidorComponente(), leitura.getAte(), leitura.valor(campo),
+                    leitura.foiImputado(campo), lim.getLimiteAtencao(), lim.getLimiteCritico());
 
-            Severidade sev = classificar(valor, lim);
+            Severidade sev = r.getSeveridade();
             if (sev == Severidade.NORMAL) continue;
 
             // UMA label por chamado: identifica servidor + componente + severidade
@@ -358,15 +363,9 @@ public class MontechLogs {
                     + lim.getNomeCodigo().toLowerCase().replaceAll("[^a-z0-9_]", "-")
                     + (sev == Severidade.CRITICO ? "-critico" : "-atencao");
 
-            alertas.add(new Alerta(lim, sev, valor, label));
+            alertas.add(new Alerta(lim, sev, r.getValor(), label, r.getMinutos(), leitura.getAte()));
         }
         return alertas;
-    }
-
-    private static Severidade classificar(double valor, LimiteComponente lim) {
-        if (lim.getLimiteCritico() != null && valor >= lim.getLimiteCritico()) return Severidade.CRITICO;
-        if (lim.getLimiteAtencao() != null && valor >= lim.getLimiteAtencao()) return Severidade.ATENCAO;
-        return Severidade.NORMAL;
     }
 
     // ---------------------------------------------------------------
@@ -430,8 +429,9 @@ public class MontechLogs {
                 .append(" (").append(srv.getToken()).append(")\n");
         desc.append("Aeroporto: ").append(aero.getNome())
                 .append(" (").append(aero.getCodigoAeroporto()).append(")\n");
-        desc.append("Janela analisada: ").append(agora.minusMinutes(JANELA_MINUTOS).format(hhmm))
-                .append(" às ").append(agora.format(hhmm))
+        desc.append("Acima do limite há ").append(a.getMinutos())
+                .append(" minuto(s) seguido(s). Último registro às ")
+                .append(Instant.ofEpochMilli(a.getAte()).atZone(FUSO).format(hhmm))
                 .append(" de ").append(agora.toLocalDate()).append("\n");
         desc.append(critico ? "COMPONENTE EM ESTADO CRÍTICO:\n" : "COMPONENTE EM ATENÇÃO:\n");
         desc.append(String.format("- %s: %.2f %s (%s)\n",
@@ -476,6 +476,20 @@ public class MontechLogs {
     }
 
     private static String nvl(String s) { return s == null ? "" : s; }
+
+    private static String horaLocal(long epochMs) {
+        return Instant.ofEpochMilli(epochMs).atZone(FUSO).format(DateTimeFormatter.ofPattern("HH:mm:ss"));
+    }
+
+    private static int lerInteiro(String chave, int padrao) {
+        try {
+            String valor = dotenv.get(chave);
+            return (valor == null || valor.isBlank()) ? padrao : Integer.parseInt(valor.trim());
+        } catch (NumberFormatException e) {
+            System.err.println("Valor inválido em " + chave + ", usando " + padrao + ".");
+            return padrao;
+        }
+    }
 
     private static String limitar(String s, int max) {
         return s.length() <= max ? s : s.substring(0, max);
