@@ -112,6 +112,37 @@ public class MontechDao {
         return id.intValue();
     }
 
+    /** Busca o chamado aberto do componente, independentemente da criticidade. */
+    public ChamadoAberto buscarChamadoAbertoPorComponente(Integer fkServidorComponente) {
+        String sql = """
+        SELECT c.idChamado, c.titulo, c.linkJira, c.tipoChamado,
+               c.fkServidorComponente, s.fkAeroporto
+        FROM chamado c
+        JOIN servidorcomponente sc ON sc.idServidorComponente = c.fkServidorComponente
+        JOIN servidor s ON s.idServidor = sc.fkServidor
+        WHERE c.fkServidorComponente = ?
+          AND c.statusChamado = 'ABERTO'
+          AND c.dt_fim IS NULL
+        ORDER BY c.dt_inicio DESC
+        LIMIT 1
+        """;
+        List<ChamadoAberto> encontrados = jdbcTemplate.query(sql, (rs, i) -> new ChamadoAberto(
+                rs.getInt("idChamado"), rs.getString("titulo"), rs.getString("linkJira"),
+                rs.getInt("fkServidorComponente"), rs.getInt("fkAeroporto"),
+                rs.getString("tipoChamado")), fkServidorComponente);
+        return encontrados.isEmpty() ? null : encontrados.get(0);
+    }
+
+    /** Atualiza criticidade e medição do chamado já aberto, sem criar outro registro. */
+    public void atualizarChamadoAberto(Integer idChamado, String titulo, String descricao,
+                                       String tipoChamado, Double valorMedido) {
+        String sql = "UPDATE chamado SET titulo = ?, descricao = ?, tipoChamado = ?, valorMedido = ? "
+                + "WHERE idChamado = ? AND statusChamado = 'ABERTO' AND dt_fim IS NULL";
+        jdbcTemplate.update(sql, titulo, descricao, tipoChamado, valorMedido, idChamado);
+        // O evento ABERTO do bronze será reenviado com a criticidade atualizada.
+        jdbcTemplate.update("UPDATE chamado SET dt_envio_bronze_aberto = NULL WHERE idChamado = ?", idChamado);
+    }
+
     /** Já existe chamado sem dt_fim para esse servidorcomponente nessa severidade? */
     public boolean existeChamadoAberto(Integer fkServidorComponente, String tipoChamado) {
         String sql = "SELECT COUNT(*) FROM chamado "

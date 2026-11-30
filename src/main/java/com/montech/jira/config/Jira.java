@@ -121,6 +121,37 @@ public class Jira {
         throw new RuntimeException("Jira request failed: " + status + " - " + response.body());
     }
 
+    /** Atualiza os campos de um chamado existente no Jira (sem criar outra issue). */
+    public void atualizarIssue(String chave, String summary, String description, String priority)
+            throws IOException, InterruptedException {
+        if (chave == null || !chave.matches("[A-Za-z0-9_]+-\\d+")) {
+            throw new IllegalArgumentException("Chave Jira inválida: " + chave);
+        }
+
+        Map<String, Object> fields = new HashMap<>();
+        fields.put("summary", summary);
+        fields.put("description", toAdf(description));
+        if (priority != null && !priority.isBlank()) {
+            fields.put("priority", Map.of("name", priority));
+        }
+
+        String json = objectMapper.writeValueAsString(Map.of("fields", fields));
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl + "/rest/api/3/issue/" + chave))
+                .timeout(Duration.ofSeconds(60))
+                .header("Authorization", authHeader)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString(json))
+                .build();
+
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() < 200 || response.statusCode() >= 300) {
+            throw new RuntimeException("Falha ao atualizar chamado Jira: " + response.statusCode()
+                    + " - " + response.body());
+        }
+    }
+
     /** Existe algum chamado ainda não concluído com essa label? */
     public boolean existeChamadoAberto(String projectKey, String label)
             throws IOException, InterruptedException {

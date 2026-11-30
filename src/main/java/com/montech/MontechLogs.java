@@ -360,8 +360,7 @@ public class MontechLogs {
             // UMA label por chamado: identifica servidor + componente + severidade
             // ex: srv-1-usocpu_geral-critico
             String label = "srv-" + srv.getIdServidor() + "-"
-                    + lim.getNomeCodigo().toLowerCase().replaceAll("[^a-z0-9_]", "-")
-                    + (sev == Severidade.CRITICO ? "-critico" : "-atencao");
+                    + lim.getNomeCodigo().toLowerCase().replaceAll("[^a-z0-9_]", "-");
 
             alertas.add(new Alerta(lim, sev, r.getValor(), label, r.getMinutos(), leitura.getAte()));
         }
@@ -407,19 +406,6 @@ public class MontechLogs {
         String nome = "[" + srv.getNomeServidor() + "] ";
         String componente = c.getNomeComponente() + " (" + status + ")";
 
-        // já existe chamado aberto para esse componente? (banco primeiro, depois Jira)
-        System.out.println(nome + "Verificando no banco de dados se já existe chamado de " + componente + "...");
-        if (dao.existeChamadoAberto(c.getIdServidorComponente(), status)) {
-            System.out.println(nome + "Já existe chamado em aberto no banco para " + componente + ".");
-            return false;
-        }
-
-        System.out.println(nome + "Verificando no Jira se já existe chamado de " + componente + "...");
-        if (jira.existeChamadoAberto(PROJETO_JIRA, a.getLabel())) {
-            System.out.println(nome + "Já existe chamado em aberto no Jira para " + componente + ".");
-            return false;
-        }
-
         DateTimeFormatter hhmm = DateTimeFormatter.ofPattern("HH:mm");
 
         String limites = String.format("atenção >= %s | crítico >= %s", c.getLimiteAtencao(), c.getLimiteCritico());
@@ -441,6 +427,46 @@ public class MontechLogs {
                 critico ? "Alerta crítico" : "Atenção",
                 c.getNomeComponente(), srv.getNomeServidor(), aero.getNome());
 
+        // Um chamado aberto por servidor + componente, independentemente da criticidade.
+        ChamadoAberto atual = dao.buscarChamadoAbertoPorComponente(c.getIdServidorComponente());
+        if (atual != null) {
+            String criticidadeAtual = atual.getTipoChamado();
+            if ("ATENCAO".equals(criticidadeAtual) && critico) {
+                System.out.println(nome + "Chamado " + atual.getChaveJira()
+                        + " será atualizado de ATENÇÃO para CRÍTICO.");
+
+                String tituloAtualizado = "Alerta crítico - " + c.getNomeComponente()
+                        + " no servidor " + srv.getNomeServidor() + " do aeroporto: " + aero.getNome();
+                String descricaoAtualizada = desc.toString();
+
+                jira.atualizarIssue(atual.getChaveJira(), tituloAtualizado,
+                        descricaoAtualizada, "High");
+                String descricaoBancoAtualizada = String.format(
+                        "%s: %.2f %s (%s) - servidor %s",
+                        c.getNomeComponente(), a.getValor(), nvl(c.getUnidadeMedida()),
+                        limites, srv.getNomeServidor());
+                dao.atualizarChamadoAberto(atual.getIdChamado(),
+                        limitar(tituloAtualizado, 200), limitar(descricaoBancoAtualizada, 255),
+                        "CRITICO", a.getValor());
+                System.out.println(nome + "Chamado " + atual.getChaveJira()
+                        + " atualizado para CRÍTICO.");
+            } else {
+                System.out.println(nome + "Já existe chamado " + atual.getChaveJira()
+                        + " aberto para este componente (" + criticidadeAtual
+                        + "). Nenhuma alteração necessária.");
+            }
+            return false;
+        }
+
+        System.out.println(nome + "Verificando no Jira se já existe chamado aberto de " + componente + "...");
+        if (jira.existeChamadoAberto(PROJETO_JIRA, a.getLabel())) {
+            System.out.println(nome + "Já existe chamado em aberto no Jira para este componente.");
+            return false;
+        }
+
+        List<String> labels = new ArrayList<>();
+        labels.add(a.getLabel());
+
         System.out.println(nome + "Abrindo chamado no Jira para " + componente + "...");
         String resposta = jira.createIssue(
                 PROJETO_JIRA,
@@ -449,7 +475,7 @@ public class MontechLogs {
                 desc.toString(),
                 critico ? "High" : "Medium",
                 agora.toLocalDate().toString(),
-                List.of(a.getLabel()));
+                labels);
 
         String chaveJira = mapper.readTree(resposta).path("key").asText();
         String linkJira = semBarraFinal(aero.getUrlJira()) + "/browse/" + chaveJira;
