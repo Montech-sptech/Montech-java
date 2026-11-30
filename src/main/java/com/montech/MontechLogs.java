@@ -37,6 +37,19 @@ public class MontechLogs {
     // Horário (ate) do último registro processado de cada servidor, por token
     private static final Map<String, Long> ULTIMO_ATE = new HashMap<>();
 
+    // Quando (relógio da máquina) chegou o último registro novo de cada servidor, por token
+    private static final Map<String, Long> ULTIMA_NOVIDADE = new HashMap<>();
+
+    // Quando cada aviso periódico foi impresso pela última vez (chave: token + ":" + tipo)
+    private static final Map<String, Long> ULTIMO_AVISO = new HashMap<>();
+
+    // Se o mesmo registro continuar sendo lido por este tempo, avisa que não há dado novo
+    // e repete o aviso a cada intervalo igual, até chegar um registro novo
+    private static final long AVISO_SEM_NOVIDADE_MS = 120_000L;
+
+    // LOG_DETALHADO=true no .env mostra também as linhas de rotina do ciclo (a cada 10 s)
+    private static final boolean LOG_DETALHADO = lerBooleano("LOG_DETALHADO", false);
+
     // Campos que não vêm no java-alertas: avisa uma única vez para não repetir a cada ciclo
     private static final Set<String> SEM_CAMPO_AVISADOS = new HashSet<>();
 
@@ -114,7 +127,7 @@ public class MontechLogs {
         int totalAbertos = 0;
         int totalFechados = 0;
 
-        System.out.println("\n===== Ciclo iniciado em " + agora + " =====");
+        detalhe("\n===== Ciclo iniciado em " + agora + " =====");
 
         // 1) Primeiro registra os chamados que foram fechados no Jira
         try {
@@ -124,9 +137,9 @@ public class MontechLogs {
         }
 
         // 2) Depois avalia os servidores e abre novos chamados
-        System.out.println("Buscando servidores ativos no banco de dados...");
+        detalhe("Buscando servidores ativos no banco de dados...");
         List<ServidorMonitorado> servidores = dao.listarServidoresAtivos();
-        System.out.println(servidores.size() + " servidor(es) ativo(s) para analisar.");
+        detalhe(servidores.size() + " servidor(es) ativo(s) para analisar.");
 
         for (ServidorMonitorado srv : servidores) {
             String nome = "[" + srv.getNomeServidor() + "] ";
@@ -135,13 +148,14 @@ public class MontechLogs {
             try {
                 String chave = String.format("03-gold/java-alertas/%s.json", srv.getToken());
 
-                System.out.println(nome + "Lendo o java-alertas no S3: " + chave);
+                detalhe(nome + "Lendo o java-alertas no S3: " + chave);
 
                 String conteudo;
                 try {
                     conteudo = s3.lerTexto(chave);
                 } catch (NoSuchKeyException e) {
-                    System.out.println(nome + "Sem java-alertas para este servidor, nada para analisar.");
+                    avisarPeriodico(srv.getToken() + ":sem-arquivo",
+                            nome + "Sem java-alertas para este servidor, nada para analisar.");
                     continue;
                 }
 
@@ -150,18 +164,33 @@ public class MontechLogs {
                 // o arquivo é lido a cada 10 s, mas só muda a cada minuto: cada registro é processado uma vez
                 Long ultimoAte = ULTIMO_ATE.get(srv.getToken());
                 if (ultimoAte != null && leitura.getAte() <= ultimoAte) {
-                    System.out.println(nome + "Sem registro novo desde a última leitura.");
+                    // só avisa quando o arquivo está parado há tempo suficiente (coletor ou ETL parados)
+                    long agoraMs = System.currentTimeMillis();
+                    long semNovidadeMs = agoraMs - ULTIMA_NOVIDADE.getOrDefault(srv.getToken(), agoraMs);
+                    if (semNovidadeMs >= AVISO_SEM_NOVIDADE_MS) {
+                        avisarPeriodico(srv.getToken() + ":parado",
+                                nome + "Sem registro novo há " + (semNovidadeMs / 60000L)
+                                        + " min (último registro de " + horaLocal(leitura.getAte()) + ").");
+                    }
                     continue;
                 }
 
                 // coletor parado ou ETL atrasada: não avalia dado velho
                 long idadeMin = (Instant.now().toEpochMilli() - leitura.getAte()) / 60000L;
                 if (idadeMin > IDADE_MAXIMA_DADO_MIN) {
-                    System.out.println(nome + "Registro de " + horaLocal(leitura.getAte()) + " com "
-                            + idadeMin + " min (máximo de " + IDADE_MAXIMA_DADO_MIN + " min): dado velho ignorado.");
+                    avisarPeriodico(srv.getToken() + ":velho",
+                            nome + "Registro de " + horaLocal(leitura.getAte()) + " com "
+                                    + idadeMin + " min (máximo de " + IDADE_MAXIMA_DADO_MIN
+                                    + " min): dado velho ignorado.");
                     continue;
                 }
                 ULTIMO_ATE.put(srv.getToken(), leitura.getAte());
+
+                // chegou registro novo: zera o controle dos avisos de arquivo parado
+                ULTIMA_NOVIDADE.put(srv.getToken(), System.currentTimeMillis());
+                ULTIMO_AVISO.remove(srv.getToken() + ":parado");
+                ULTIMO_AVISO.remove(srv.getToken() + ":velho");
+                ULTIMO_AVISO.remove(srv.getToken() + ":sem-arquivo");
 
                 System.out.println(nome + "Registro novo de " + horaLocal(leitura.getAte()) + " ("
                         + leitura.getLeituras() + " leitura(s)"
@@ -194,14 +223,14 @@ public class MontechLogs {
         int[] enviados = enviarPendentesBronze(dao, writer);
 
         if (totalAbertos == 0 && totalFechados == 0 && enviados[0] == 0 && enviados[1] == 0) {
-            System.out.println("Nada para cadastrar ou atualizar neste ciclo.");
+            detalhe("Nada para cadastrar ou atualizar neste ciclo.");
         } else {
             System.out.println("Resumo do ciclo: " + totalAbertos + " chamado(s) aberto(s), "
                     + totalFechados + " chamado(s) fechado(s), "
                     + enviados[0] + " evento(s) ABERTO e " + enviados[1]
                     + " evento(s) FECHADO enviado(s) ao bronze.");
         }
-        System.out.println("===== Ciclo finalizado =====");
+        detalhe("===== Ciclo finalizado =====");
     }
 
     // ---------------------------------------------------------------
@@ -226,14 +255,14 @@ public class MontechLogs {
     /** Retorna quantos chamados foram fechados (dt_fim registrada) neste ciclo. */
     private static int verificarChamadosFechados(MontechDao dao, Map<Integer, Aeroporto> aeroportos,
                                                  Map<Integer, Jira> jiras, LocalDateTime agora) {
-        System.out.println("Verificando no banco de dados se há chamados em aberto...");
+        detalhe("Verificando no banco de dados se há chamados em aberto...");
         List<ChamadoAberto> abertos = dao.listarChamadosAbertos();
 
         if (abertos.isEmpty()) {
-            System.out.println("Nenhum chamado em aberto no banco, nada para verificar no Jira.");
+            detalhe("Nenhum chamado em aberto no banco, nada para verificar no Jira.");
             return 0;
         }
-        System.out.println(abertos.size() + " chamado(s) em aberto no banco.");
+        detalhe(abertos.size() + " chamado(s) em aberto no banco.");
 
         // agrupa por aeroporto (cada aeroporto tem seu Jira) e consulta uma vez por aeroporto
         Map<Integer, List<ChamadoAberto>> porAeroporto = new HashMap<>();
@@ -254,14 +283,14 @@ public class MontechLogs {
                     }
                 }
 
-                System.out.println("Verificando no Jira (aeroporto " + entry.getKey() + ") se algum dos "
+                detalhe("Verificando no Jira (aeroporto " + entry.getKey() + ") se algum dos "
                         + porChave.size() + " chamado(s) foi fechado...");
 
                 Map<String, LocalDateTime> fechadas =
                         jira.buscarFechadas(new ArrayList<>(porChave.keySet()), FUSO);
 
                 if (fechadas.isEmpty()) {
-                    System.out.println("Nenhum chamado fechado no Jira (aeroporto " + entry.getKey() + ").");
+                    detalhe("Nenhum chamado fechado no Jira (aeroporto " + entry.getKey() + ").");
                     continue;
                 }
 
@@ -502,6 +531,28 @@ public class MontechLogs {
     }
 
     private static String nvl(String s) { return s == null ? "" : s; }
+
+    /** Linha de rotina: só aparece com LOG_DETALHADO=true. */
+    private static void detalhe(String mensagem) {
+        if (LOG_DETALHADO) {
+            System.out.println(mensagem);
+        }
+    }
+
+    /** Imprime a mensagem na primeira vez e depois no máximo uma vez a cada AVISO_SEM_NOVIDADE_MS. */
+    private static void avisarPeriodico(String chave, String mensagem) {
+        long agoraMs = System.currentTimeMillis();
+        Long ultimo = ULTIMO_AVISO.get(chave);
+        if (ultimo == null || agoraMs - ultimo >= AVISO_SEM_NOVIDADE_MS) {
+            System.out.println(mensagem);
+            ULTIMO_AVISO.put(chave, agoraMs);
+        }
+    }
+
+    private static boolean lerBooleano(String chave, boolean padrao) {
+        String valor = dotenv.get(chave);
+        return (valor == null || valor.isBlank()) ? padrao : Boolean.parseBoolean(valor.trim());
+    }
 
     private static String horaLocal(long epochMs) {
         return Instant.ofEpochMilli(epochMs).atZone(FUSO).format(DateTimeFormatter.ofPattern("HH:mm:ss"));
