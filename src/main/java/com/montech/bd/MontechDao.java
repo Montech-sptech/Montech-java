@@ -78,10 +78,6 @@ public class MontechDao {
     // CHAMADO
     // ---------------------------------------------------------------
 
-    /**
-     * Registra na tabela chamado o chamado aberto no Jira e devolve o idChamado gerado.
-     * Exige a coluna valorMedido (ver etapa1b_valor_medido.sql).
-     */
     public int inserirChamado(String titulo, String descricao, String tipoChamado,
                               String linkJira, LocalDateTime dtInicio, Integer fkServidorComponente,
                               Double valorMedido) {
@@ -112,7 +108,6 @@ public class MontechDao {
         return id.intValue();
     }
 
-    /** Busca o chamado aberto do componente, independentemente da criticidade. */
     public ChamadoAberto buscarChamadoAbertoPorComponente(Integer fkServidorComponente) {
         String sql = """
         SELECT c.idChamado, c.titulo, c.linkJira, c.tipoChamado,
@@ -133,17 +128,17 @@ public class MontechDao {
         return encontrados.isEmpty() ? null : encontrados.get(0);
     }
 
-    /** Atualiza criticidade e medição do chamado já aberto, sem criar outro registro. */
+    /** Atualiza criticidade, medição e marca que evoluiu de ATENCAO para CRITICO. */
     public void atualizarChamadoAberto(Integer idChamado, String titulo, String descricao,
                                        String tipoChamado, Double valorMedido) {
-        String sql = "UPDATE chamado SET titulo = ?, descricao = ?, tipoChamado = ?, valorMedido = ? "
+        String sql = "UPDATE chamado SET titulo = ?, descricao = ?, tipoChamado = ?, "
+                + "evoluiu_critico = 1, valorMedido = ? "
                 + "WHERE idChamado = ? AND statusChamado = 'ABERTO' AND dt_fim IS NULL";
         jdbcTemplate.update(sql, titulo, descricao, tipoChamado, valorMedido, idChamado);
-        // O evento ABERTO do bronze será reenviado com a criticidade atualizada.
+        // O evento ABERTO do bronze será reenviado como PROGRESSIVO.
         jdbcTemplate.update("UPDATE chamado SET dt_envio_bronze_aberto = NULL WHERE idChamado = ?", idChamado);
     }
 
-    /** Já existe chamado sem dt_fim para esse servidorcomponente nessa severidade? */
     public boolean existeChamadoAberto(Integer fkServidorComponente, String tipoChamado) {
         String sql = "SELECT COUNT(*) FROM chamado "
                 + "WHERE fkServidorComponente = ? AND tipoChamado = ? "
@@ -153,7 +148,6 @@ public class MontechDao {
         return qtd > 0;
     }
 
-    /** Chamados que ainda não têm dt_fim (candidatos a terem sido fechados no Jira). */
     public List<ChamadoAberto> listarChamadosAbertos() {
         String sql = """
         SELECT c.idChamado, c.titulo, c.linkJira,
@@ -171,11 +165,6 @@ public class MontechDao {
                 rs.getInt("fkAeroporto")));
     }
 
-    /**
-     * Marca o chamado como FECHADO e grava a data de fim. O GREATEST garante dt_fim >= dt_inicio
-     * (exigido pela constraint ck_chamado_datas) mesmo se o relógio do Jira estiver adiantado
-     * em relação ao do Java.
-     */
     public void fecharChamado(Integer idChamado, LocalDateTime dtFim) {
         String sql = "UPDATE chamado SET statusChamado = 'FECHADO', dt_fim = GREATEST(?, dt_inicio) "
                 + "WHERE idChamado = ?";
@@ -187,9 +176,10 @@ public class MontechDao {
     // CHAMADO: eventos para o bronze e notificação (controle de envio)
     // ---------------------------------------------------------------
 
-    /** Colunas e joins comuns a todas as consultas que montam um ChamadoEvento. */
     private static final String SELECT_EVENTO = """
-        SELECT c.idChamado, c.titulo, c.descricao, c.tipoChamado, c.statusChamado, c.linkJira,
+        SELECT c.idChamado, c.titulo, c.descricao,
+               CASE WHEN c.evoluiu_critico = 1 THEN 'PROGRESSIVO' ELSE c.tipoChamado END AS tipoChamado,
+               c.statusChamado, c.linkJira,
                c.valorMedido, c.dt_inicio, c.dt_fim,
                sc.idServidorComponente, sc.limiteAtencao, sc.limiteCritico,
                comp.nomeComponente, comp.nomeCodigo, comp.unidadeMedida,
@@ -202,7 +192,6 @@ public class MontechDao {
         JOIN aeroporto a ON a.idAeroporto = s.fkAeroporto
         """;
 
-    /** Monta o evento completo de um chamado, ou null se o id não existir. */
     public ChamadoEvento buscarChamadoEvento(Integer idChamado) {
         List<ChamadoEvento> lista = jdbcTemplate.query(
                 SELECT_EVENTO + " WHERE c.idChamado = ?",
@@ -211,20 +200,12 @@ public class MontechDao {
         return lista.isEmpty() ? null : lista.get(0);
     }
 
-    /**
-     * Chamados cujo evento ABERTO ainda não foi enviado ao bronze (inclui os que já
-     * foram fechados depois: o ABERTO precisa chegar primeiro). Mais antigos primeiro.
-     */
     public List<ChamadoEvento> listarPendentesBronzeAberto(int limite) {
         String sql = SELECT_EVENTO
                 + " WHERE c.dt_envio_bronze_aberto IS NULL ORDER BY c.idChamado LIMIT ?";
         return jdbcTemplate.query(sql, (rs, i) -> mapearEvento(rs), limite);
     }
 
-    /**
-     * Chamados fechados cujo evento FECHADO ainda não foi enviado ao bronze.
-     * Só entram os que já tiveram o ABERTO enviado, para o FECHADO nunca chegar antes.
-     */
     public List<ChamadoEvento> listarPendentesBronzeFechado(int limite) {
         String sql = SELECT_EVENTO
                 + " WHERE c.statusChamado = 'FECHADO' AND c.dt_fim IS NOT NULL"
@@ -234,32 +215,24 @@ public class MontechDao {
         return jdbcTemplate.query(sql, (rs, i) -> mapearEvento(rs), limite);
     }
 
-    /**
-     * Chamados ainda abertos cuja notificação por e-mail (SNS) não foi enviada.
-     * Chamado que já fechou não gera e-mail atrasado.
-     */
-    public List<ChamadoEvento> listarPendentesNotificacao(int limite) {
+    public List listarPendentesNotificacao(int limite) {
         String sql = SELECT_EVENTO
                 + " WHERE c.dt_notificacao_sns IS NULL AND c.statusChamado = 'ABERTO'"
                 + " ORDER BY c.idChamado LIMIT ?";
         return jdbcTemplate.query(sql, (rs, i) -> mapearEvento(rs), limite);
     }
-
     public void marcarEnviadoBronzeAberto(Integer idChamado, LocalDateTime quando) {
         jdbcTemplate.update("UPDATE chamado SET dt_envio_bronze_aberto = ? WHERE idChamado = ?",
                 quando, idChamado);
     }
-
     public void marcarEnviadoBronzeFechado(Integer idChamado, LocalDateTime quando) {
         jdbcTemplate.update("UPDATE chamado SET dt_envio_bronze_fechado = ? WHERE idChamado = ?",
                 quando, idChamado);
     }
-
     public void marcarNotificadoSns(Integer idChamado, LocalDateTime quando) {
         jdbcTemplate.update("UPDATE chamado SET dt_notificacao_sns = ? WHERE idChamado = ?",
                 quando, idChamado);
     }
-
     private ChamadoEvento mapearEvento(ResultSet rs) throws SQLException {
         ChamadoEvento e = new ChamadoEvento();
         e.setIdChamado(rs.getInt("idChamado"));
@@ -271,25 +244,21 @@ public class MontechDao {
         e.setValorMedido(paraDouble(rs.getBigDecimal("valorMedido")));
         e.setDtInicio(rs.getObject("dt_inicio", LocalDateTime.class));
         e.setDtFim(rs.getObject("dt_fim", LocalDateTime.class));
-
         e.setIdServidorComponente(rs.getInt("idServidorComponente"));
         e.setLimiteAtencao(paraDouble(rs.getBigDecimal("limiteAtencao")));
         e.setLimiteCritico(paraDouble(rs.getBigDecimal("limiteCritico")));
         e.setNomeComponente(rs.getString("nomeComponente"));
         e.setNomeCodigo(rs.getString("nomeCodigo"));
         e.setUnidadeMedida(rs.getString("unidadeMedida"));
-
         e.setIdServidor(rs.getInt("idServidor"));
         e.setToken(rs.getString("token"));
         e.setNomeServidor(rs.getString("nomeServidor"));
-
         e.setIdAeroporto(rs.getInt("idAeroporto"));
         e.setNomeAeroporto(rs.getString("nomeAeroporto"));
         e.setCodigoAeroporto(rs.getString("codigoAeroporto"));
         e.setIdEmpresa(rs.getInt("idEmpresa"));
         return e;
     }
-
     private static Double paraDouble(BigDecimal valor) {
         return valor == null ? null : valor.doubleValue();
     }
