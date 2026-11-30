@@ -9,4 +9,4 @@ RUN mvn -q clean package -DskipTests
 FROM eclipse-temurin:21-jre
 WORKDIR /app
 COPY --from=build /app/target/MontechLogs-jar-with-dependencies.jar app.jar
-CMD ["java", "-jar", "app.jar"]
+CMD ["java", "-Xmx300m", "-jar", "app.jar"]
